@@ -56,13 +56,76 @@ class ConversationOrchestrator:
     ) -> tuple[ActionDecision, str]:
         existing = self.store.get_message_decision(chat_id, message_id)
         if existing:
+            category = MessageCategory(existing["category"])
+            question_key = existing.get("question_key")
+            replayed = classify_message(
+                text,
+                reply_to_msg_id=reply_to_msg_id,
+                known_questions=self.store.list_questions(),
+                known_source_msg_ids=self.store.list_question_source_msg_ids(chat_id),
+            )
+            if (
+                category == MessageCategory.QUESTION_CONTINUATION
+                and question_key
+            ):
+                self.store.append_question_continuation(
+                    question_key, chat_id, message_id, text
+                )
+            elif category == MessageCategory.QUESTION_ALREADY_ANSWERED and question_key:
+                self.store.upsert_question(
+                    question_key,
+                    chat_id,
+                    canonical_title=replayed.canonical_title,
+                    slug=replayed.slug,
+                    source_msg_id=message_id,
+                    question_text=text,
+                    status="ANSWER_RECORDED",
+                    recorded_answer=replayed.recorded_answer,
+                    manual_protected=True,
+                    submission_prefix=replayed.submission_prefix,
+                )
+            elif category == MessageCategory.QUESTION_EXPIRED and question_key:
+                self.store.upsert_question(
+                    question_key,
+                    chat_id,
+                    canonical_title=replayed.canonical_title,
+                    slug=replayed.slug,
+                    source_msg_id=message_id,
+                    question_text=text,
+                    status="EXPIRED",
+                )
+
+            decision = ActionDecision(existing["decision"])
+            if (
+                decision in {ActionDecision.SOLVE_AND_SUBMIT, ActionDecision.SOLVE_AND_RETRY}
+                and question_key
+            ):
+                question = self.store.get_question(question_key)
+                if question is None and category in {
+                    MessageCategory.NEW_QUESTION,
+                    MessageCategory.QUESTION_UPDATE,
+                }:
+                    self.store.upsert_question(
+                        question_key,
+                        chat_id,
+                        canonical_title=replayed.canonical_title or text.splitlines()[0][:64],
+                        slug=replayed.slug,
+                        source_msg_id=message_id,
+                        question_text=text,
+                        status="UNANSWERED",
+                        submission_prefix=replayed.submission_prefix,
+                    )
+                self.store.enqueue_task(
+                    question_key,
+                    chat_id,
+                    message_id,
+                    text,
+                    allow_retry=decision == ActionDecision.SOLVE_AND_RETRY,
+                )
             return ActionDecision(existing["decision"]), existing["explanation"]
 
         known = self.store.list_questions()
-        source_ids = {}
-        for key, q in known.items():
-            if q.get("source_msg_id"):
-                source_ids[int(q["source_msg_id"])] = key
+        source_ids = self.store.list_question_source_msg_ids(chat_id)
 
         parsed = classify_message(
             text,
@@ -121,6 +184,36 @@ class ConversationOrchestrator:
         if not recorded:
             return decision, "Duplicate Telegram message ignored; prior decision is already persisted."
         await self.gateway.send_log(f"[{parsed.category.value} -> {decision.value}] {explanation}")
+
+        if parsed.category == MessageCategory.QUESTION_CONTINUATION and parsed.question_key:
+            self.store.append_question_continuation(
+                parsed.question_key, chat_id, message_id, text
+            )
+
+        if parsed.category == MessageCategory.QUESTION_ALREADY_ANSWERED and parsed.question_key:
+            self.store.upsert_question(
+                parsed.question_key,
+                chat_id,
+                canonical_title=parsed.canonical_title,
+                slug=parsed.slug,
+                source_msg_id=message_id,
+                question_text=text,
+                status="ANSWER_RECORDED",
+                recorded_answer=parsed.recorded_answer,
+                manual_protected=True,
+                submission_prefix=parsed.submission_prefix,
+            )
+
+        if parsed.category == MessageCategory.QUESTION_EXPIRED and parsed.question_key:
+            self.store.upsert_question(
+                parsed.question_key,
+                chat_id,
+                canonical_title=parsed.canonical_title,
+                slug=parsed.slug,
+                source_msg_id=message_id,
+                question_text=text,
+                status="EXPIRED",
+            )
 
         if parsed.category == MessageCategory.QUESTION_LIST:
             for entry in parsed.menu_entries:

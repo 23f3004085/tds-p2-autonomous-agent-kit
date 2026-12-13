@@ -15,6 +15,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telethon import TelegramClient
+from telethon.sessions import StringSession
 from telegram_entities import is_placeholder_chat_id, resolve_telegram_entity
 
 
@@ -94,6 +95,22 @@ def redact(text: str) -> str:
         if value:
             out = out.replace(value, "[REDACTED]")
     return out
+
+
+def write_string_session(path: Path, session_string: str) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=".telegram-string-", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(session_string)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 async def send_and_show_response(client: TelegramClient, bot, command: str) -> None:
@@ -299,6 +316,13 @@ async def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--start", action="store_true", help="Send /start to @tdsiitmbot")
     parser.add_argument("--games", action="store_true", help="Send /games to @tdsiitmbot")
     parser.add_argument("--test-agent", action="store_true", help="Run the ungraded /test_agent git hash round-trip")
+    parser.add_argument(
+        "--export-string-session",
+        nargs="?",
+        const=str(SESSION_DIR / "telegram.string"),
+        type=Path,
+        help="Write the authenticated StringSession to a mode-0600 file (default: secrets/telegram.string)",
+    )
     args = parser.parse_args(argv)
 
     load_config()
@@ -339,9 +363,14 @@ async def main(argv: list[str] | None = None) -> int:
             send_games=args.games,
             test_agent=args.test_agent,
         )
+        string_session = StringSession.save(client.session) if args.export_string_session else None
+        if string_session:
+            write_string_session(args.export_string_session, string_session)
         await client.disconnect()
         os.chmod(SESSION_PATH, 0o600)
         print(f"Persisted secure Telethon session at {SESSION_PATH}")
+        if string_session:
+            print(f"StringSession exported to {args.export_string_session} with mode 0600.")
         return 0
     except Exception as exc:
         print(f"BLOCKER: {type(exc).__name__}: {exc}")

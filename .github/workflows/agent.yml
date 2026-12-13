@@ -1,0 +1,187 @@
+name: TDS Project 2 agent
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: tds-p2-agent
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      state_uploaded: ${{ steps.upload.outcome == 'success' }}
+    steps:
+      - name: Check out agent
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-agent.txt
+
+      - name: Install runtime dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements-agent.txt
+
+      - name: Restore encrypted lifecycle state
+        id: restore
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TDS_STATE_ENCRYPTION_KEY: ${{ secrets.TDS_STATE_ENCRYPTION_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$TDS_STATE_ENCRYPTION_KEY" ]]; then
+            echo "::error::Set the TDS_STATE_ENCRYPTION_KEY repository secret before running this workflow."
+            exit 1
+          fi
+
+          latest_run_id="$(
+            gh api --paginate --slurp \
+              "/repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+              | jq -r --arg branch "$GITHUB_REF_NAME" \
+                  '[.[].artifacts[] | select(.name == "tds-lifecycle-state" and .expired == false and .workflow_run.head_branch == $branch)] | sort_by(.created_at) | last | .workflow_run.id // empty'
+          )"
+
+          mkdir -p data
+          if [[ -n "$latest_run_id" ]]; then
+            mkdir -p .state-download
+            gh run download "$latest_run_id" \
+              --repo "$GITHUB_REPOSITORY" \
+              --name tds-lifecycle-state \
+              --dir .state-download
+            python state_persistence.py decrypt \
+              .state-download/lifecycle-state.enc data/tasks.db
+          else
+            prior_runs="$(
+              gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/agent.yml/runs?branch=${GITHUB_REF_NAME}&status=completed&per_page=1" \
+                --jq '.total_count'
+            )"
+            if [[ "$prior_runs" != "0" ]]; then
+              echo "::error::No unexpired lifecycle artifact was found; refusing to initialize empty state after a prior run."
+              exit 1
+            fi
+            echo "No previous state artifact; initializing a new lifecycle database."
+          fi
+
+      - name: Validate required Telegram configuration
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TDS_OWNER_ID: ${{ secrets.TDS_OWNER_ID }}
+          TDS_BOT_ID: ${{ secrets.TDS_BOT_ID }}
+          TDS_P2_GROUP_ID: ${{ secrets.TDS_P2_GROUP_ID }}
+          TDS_LOGS_GROUP_ID: ${{ secrets.TDS_LOGS_GROUP_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "${TELEGRAM_API_ID:-}" ]] || missing+=("TELEGRAM_API_ID")
+          [[ -n "${TELEGRAM_API_HASH:-}" ]] || missing+=("TELEGRAM_API_HASH")
+          [[ -n "${TG_SESSION:-}" ]] || missing+=("TG_SESSION")
+          [[ -n "${TDS_OWNER_ID:-}" ]] || missing+=("TDS_OWNER_ID")
+          [[ -n "${TDS_BOT_ID:-}" ]] || missing+=("TDS_BOT_ID")
+          [[ -n "${TDS_P2_GROUP_ID:-}" ]] || missing+=("TDS_P2_GROUP_ID")
+          [[ -n "${TDS_LOGS_GROUP_ID:-}" ]] || missing+=("TDS_LOGS_GROUP_ID")
+          if (( ${#missing[@]} )); then
+            printf '::error::Missing required Telegram Secrets: %s\n' "${missing[*]}"
+            exit 1
+          fi
+
+      - name: Report provider and sandbox prerequisites
+        run: |
+          for tool in codex agy docker bwrap; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              printf '%s: available\n' "$tool"
+            else
+              printf '%s: unavailable; related solving or sandbox operations will fail closed\n' "$tool"
+            fi
+          done
+          if command -v docker >/dev/null 2>&1 && docker image inspect tds-codex:1.0 >/dev/null 2>&1; then
+            echo "tds-codex:1.0: available"
+          else
+            echo "tds-codex:1.0: unavailable; GPT solving will fail closed"
+          fi
+          echo "No paid API-key fallback is configured or supported."
+
+      - name: Run bounded agent poll
+        id: agent
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          TDS_OWNER_ID: ${{ secrets.TDS_OWNER_ID }}
+          TDS_BOT_ID: ${{ secrets.TDS_BOT_ID }}
+          TDS_P2_GROUP_ID: ${{ secrets.TDS_P2_GROUP_ID }}
+          TDS_LOGS_GROUP_ID: ${{ secrets.TDS_LOGS_GROUP_ID }}
+          TDS_NONINTERACTIVE: "1"
+          TDS_DATABASE_PATH: data/tasks.db
+          TDS_DRY_RUN: ${{ vars.TDS_DRY_RUN || '1' }}
+          TDS_ALLOW_GRADED_SUBMISSIONS: ${{ vars.TDS_ALLOW_GRADED_SUBMISSIONS || '0' }}
+          TDS_ONCE_MAX_RUNTIME_SECONDS: "480"
+          TDS_ONCE_POLL_SECONDS: "20"
+          PYTHONUNBUFFERED: "1"
+        run: python agent.py --once
+
+      - name: Encrypt lifecycle state
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          TDS_STATE_ENCRYPTION_KEY: ${{ secrets.TDS_STATE_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f data/tasks.db ]]; then
+            echo "::error::Lifecycle database is missing; state was not uploaded."
+            exit 1
+          fi
+          mkdir -p state-out
+          python state_persistence.py encrypt data/tasks.db state-out/lifecycle-state.enc
+
+      - name: Upload encrypted lifecycle state
+        id: upload
+        if: always() && steps.restore.outcome == 'success' && steps.agent.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tds-lifecycle-state
+          path: state-out/lifecycle-state.enc
+          if-no-files-found: error
+          retention-days: 30
+
+  cleanup:
+    needs: agent
+    if: always() && needs.agent.outputs.state_uploaded == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Remove superseded lifecycle artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r artifact_id; do
+            [[ "$artifact_id" =~ ^[0-9]+$ ]] || continue
+            gh api --method DELETE \
+              "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}" >/dev/null
+          done < <(
+            gh api --paginate --slurp \
+              "/repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100" \
+              | jq -r --arg branch "$GITHUB_REF_NAME" --arg run_id "$GITHUB_RUN_ID" \
+                  '.[].artifacts[] | select(.name == "tds-lifecycle-state" and .workflow_run.head_branch == $branch and (.workflow_run.id | tostring) != $run_id) | .id'
+          )

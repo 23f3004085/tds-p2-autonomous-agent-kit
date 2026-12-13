@@ -1,6 +1,7 @@
 # Core Telegram & Environment
 telethon>=1.36.0
 python-dotenv>=1.0.1
+cryptography>=41.0.0
 
 # HTTP, Scraping & Public APIs
 requests>=2.32.3

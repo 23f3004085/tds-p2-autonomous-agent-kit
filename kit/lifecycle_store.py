@@ -116,6 +116,15 @@ class LifecycleStore:
                     PRIMARY KEY (chat_id, message_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS question_continuations (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    question_key TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS message_decisions (
                     chat_id INTEGER NOT NULL,
                     message_id INTEGER NOT NULL,
@@ -247,6 +256,79 @@ class LifecycleStore:
             row = conn.execute("SELECT * FROM questions WHERE question_key = ?", (question_key,)).fetchone()
             return dict(row) if row else None
 
+    def list_question_source_msg_ids(self, chat_id: Optional[int] = None) -> dict[int, str]:
+        with self.connect() as conn:
+            if chat_id is None:
+                rows = conn.execute(
+                    """
+                    SELECT source_msg_id AS message_id, question_key
+                    FROM questions WHERE source_msg_id IS NOT NULL
+                    UNION
+                    SELECT message_id, question_key FROM question_continuations
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT source_msg_id AS message_id, question_key
+                    FROM questions WHERE chat_id = ? AND source_msg_id IS NOT NULL
+                    UNION
+                    SELECT message_id, question_key FROM question_continuations WHERE chat_id = ?
+                    """,
+                    (chat_id, chat_id),
+                ).fetchall()
+            return {int(row["message_id"]): str(row["question_key"]) for row in rows}
+
+    def append_question_continuation(
+        self,
+        question_key: str,
+        chat_id: int,
+        message_id: int,
+        text: str,
+    ) -> bool:
+        """Append a related fragment once, updating a queued task's prompt too."""
+        safe_text = (text or "").strip()
+        if not safe_text:
+            return False
+        ts = _utc_now()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            question = conn.execute(
+                "SELECT question_text, status, manual_protected, chat_id FROM questions WHERE question_key = ?",
+                (question_key,),
+            ).fetchone()
+            if (
+                question is None
+                or int(question["chat_id"]) != chat_id
+                or question["manual_protected"]
+                or str(question["status"]).upper() in {
+                    "SOLUTION_VERIFIED", "SUBMISSION_PENDING", "SUBMISSION_UNKNOWN",
+                    "ANSWER_RECORDED", "ACCEPTED", "EXPIRED", "CLOSED",
+                }
+            ):
+                return False
+            inserted = conn.execute(
+                """
+                INSERT INTO question_continuations (chat_id, message_id, question_key, text, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, message_id) DO NOTHING
+                """,
+                (chat_id, message_id, question_key, safe_text[:50000], ts),
+            ).rowcount
+            if not inserted:
+                return False
+            old_text = str(question["question_text"] or "")
+            updated_text = (old_text + "\n" + safe_text).strip()[:100000]
+            conn.execute(
+                "UPDATE questions SET question_text = ?, updated_at = ? WHERE question_key = ?",
+                (updated_text, ts, question_key),
+            )
+            conn.execute(
+                "UPDATE tasks SET question = ?, updated_at = ? WHERE question_key = ? AND status = 'pending'",
+                (updated_text, ts, question_key),
+            )
+            return True
+
     def upsert_question(
         self,
         question_key: str,
@@ -372,6 +454,16 @@ class LifecycleStore:
                 if sent:
                     target = conn.execute("SELECT * FROM questions WHERE question_key = ?", (sent["question_key"],)).fetchone()
                 if target is None:
+                    continuation = conn.execute(
+                        "SELECT question_key FROM question_continuations WHERE chat_id = ? AND message_id = ?",
+                        (chat_id, reply_to_msg_id),
+                    ).fetchone()
+                    if continuation:
+                        target = conn.execute(
+                            "SELECT * FROM questions WHERE question_key = ?",
+                            (continuation["question_key"],),
+                        ).fetchone()
+                if target is None:
                     target = conn.execute("SELECT * FROM questions WHERE chat_id = ? AND source_msg_id = ?", (chat_id, reply_to_msg_id)).fetchone()
             if target is None:
                 cands = conn.execute(
@@ -439,6 +531,44 @@ class LifecycleStore:
                 """,
                 ("1" if paused else "0", _utc_now()),
             )
+
+    def get_agent_state(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM agent_state WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_agent_state(self, key: str, value: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_state (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, _utc_now()),
+            )
+
+    def recover_orphaned_questions(self) -> list[int]:
+        """Re-enqueue unanswered questions persisted before a crash interrupted enqueue."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT question_key, chat_id, source_msg_id, question_text
+                FROM questions
+                WHERE status = 'UNANSWERED' AND manual_protected = 0
+                    AND active_task_id IS NULL AND source_msg_id IS NOT NULL
+                """
+            ).fetchall()
+        recovered = []
+        for row in rows:
+            task_id = self.enqueue_task(
+                str(row["question_key"]),
+                int(row["chat_id"]),
+                int(row["source_msg_id"]),
+                str(row["question_text"] or ""),
+            )
+            if task_id is not None:
+                recovered.append(task_id)
+        return recovered
 
     def claim_next_task(self) -> Optional[dict[str, Any]]:
         if self.is_paused():

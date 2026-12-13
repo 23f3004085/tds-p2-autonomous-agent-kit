@@ -12,10 +12,12 @@ import signal
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
+from telethon.sessions import StringSession
 
 from kit.lifecycle_store import LifecycleStore
 from kit.protocol_classifier import ActionDecision, MessageCategory, classify_message
@@ -26,6 +28,7 @@ from core.instance_lock import InstanceLock
 from core.owner_commands import OwnerCommandRunner
 from core.solver import Solver
 from core.verifier import verify_candidate
+from history_polling import initialize_history_cursors, poll_history
 from telegram_entities import is_placeholder_chat_id, resolve_telegram_entity
 
 
@@ -70,6 +73,32 @@ def _int_env(name: str) -> int:
     if not value:
         raise RuntimeError(f"Missing required configuration: {name}")
     return int(value)
+
+
+def create_telegram_client(api_id: int, api_hash: str, *, session_string: str | None = None):
+    """Prefer a supplied StringSession, retaining the existing local session-file path."""
+    token = (session_string if session_string is not None else os.environ.get("TG_SESSION", "")).strip()
+    session = StringSession(token) if token else str(ROOT / "secrets" / "telegram.session")
+    return TelegramClient(session, api_id, api_hash), bool(token)
+
+
+async def start_telegram_client(client, *, noninteractive: bool) -> None:
+    if not noninteractive:
+        await client.start()
+        return
+    await client.connect()
+    if not await client.is_user_authorized():
+        raise RuntimeError("Telegram session is not authorized; provide TG_SESSION or a valid local session file")
+
+
+async def verify_telegram_owner(client, owner_id: int) -> None:
+    me = await client.get_me()
+    if getattr(me, "id", None) != owner_id:
+        raise RuntimeError("Authenticated Telegram account does not match configured TDS_OWNER_ID")
+
+
+async def disconnect_bounded(client, timeout_seconds: float = 10.0) -> None:
+    await asyncio.wait_for(client.disconnect(), timeout=max(0.1, timeout_seconds))
 
 
 async def process_task(
@@ -141,7 +170,7 @@ async def process_task(
         return {"ok": True, "provider": provider, "model": model, "submitted": sent is not None}
     except Exception as exc:
         latest = store.get_question(str(task["question_key"]))
-        error = type(exc).__name__ + ": " + str(exc)[:500]
+        error = type(exc).__name__
         if latest and latest.get("status") == "SUBMISSION_UNKNOWN":
             await gateway.send_log(
                 f"Task {task['id']} submission outcome is uncertain; automatic retry disabled. Manual reconciliation required."
@@ -160,15 +189,147 @@ async def process_task(
         return {"ok": False, "reason": str(exc)[:500]}
 
 
+async def run_once(
+    *,
+    client,
+    chats: list[tuple[int, object, bool]],
+    bot_id: int,
+    store: LifecycleStore,
+    gateway: TelegramGateway,
+    orchestrator: ConversationOrchestrator,
+    solver: Solver,
+    max_runtime_seconds: float,
+    poll_seconds: float,
+    test_agent_only: bool = False,
+    owner_chat: tuple[int, object] | None = None,
+    owner_id: int | None = None,
+    owner_runner: OwnerCommandRunner | None = None,
+) -> dict[str, int]:
+    """Poll Telegram history, discover questions, and drain eligible work within a deadline."""
+    started = time.monotonic()
+    deadline = started + max(1.0, max_runtime_seconds)
+    history_chats = [(chat_id, peer) for chat_id, peer, _ in chats]
+    cursor_chats = history_chats + ([owner_chat] if owner_chat else [])
+    await initialize_history_cursors(client, cursor_chats, store)
+
+    async def handle_history_message(chat_id: int, message) -> None:
+        text = getattr(message, "raw_text", "") or ""
+        if test_agent_only:
+            parsed = classify_message(text)
+            if not (
+                "/test_agent" in text.lower()
+                or (parsed.question_key or "").startswith("test_agent:")
+                or "agent test" in text.lower()
+            ):
+                return
+        buttons = getattr(message, "buttons", None)
+        if buttons and hasattr(message, "get_buttons"):
+            buttons = await message.get_buttons()
+        await orchestrator.handle_bot_message(
+            chat_id=chat_id,
+            message_id=int(message.id),
+            text=text,
+            buttons=buttons,
+            reply_to_msg_id=getattr(message, "reply_to_msg_id", None),
+        )
+
+    async def handle_owner_message(chat_id: int, message) -> None:
+        if owner_runner is None:
+            return
+        event = SimpleNamespace(chat_id=chat_id, sender_id=getattr(message, "sender_id", None), message=message)
+        await owner_runner.handle(event, getattr(message, "raw_text", "") or "")
+
+    history_count = await poll_history(
+        client,
+        history_chats,
+        store,
+        bot_id=bot_id,
+        on_message=handle_history_message,
+    )
+    if owner_chat and owner_id is not None:
+        history_count += await poll_history(
+            client,
+            [owner_chat],
+            store,
+            bot_id=owner_id,
+            on_message=handle_owner_message,
+            include_outgoing=True,
+        )
+
+    if not store.is_paused():
+        for chat_id, _, task_group in chats:
+            if time.monotonic() >= deadline:
+                break
+            await gateway.send_discovery_command(chat_id, task_group=task_group)
+
+        poll_deadline = min(deadline, time.monotonic() + max(0.0, poll_seconds))
+        while time.monotonic() < poll_deadline:
+            history_count += await poll_history(
+                client,
+                history_chats,
+                store,
+                bot_id=bot_id,
+                on_message=handle_history_message,
+            )
+            if owner_chat and owner_id is not None:
+                history_count += await poll_history(
+                    client,
+                    [owner_chat],
+                    store,
+                    bot_id=owner_id,
+                    on_message=handle_owner_message,
+                    include_outgoing=True,
+                )
+            await asyncio.sleep(min(1.0, max(0.0, poll_deadline - time.monotonic())))
+
+    processed_tasks = 0
+    failed_tasks = 0
+    while not store.is_paused() and time.monotonic() < deadline:
+        task = store.claim_next_task()
+        if not task:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            break
+        result = await asyncio.wait_for(
+            process_task(
+                task,
+                store=store,
+                gateway=gateway,
+                solver=solver,
+                test_agent_only=test_agent_only,
+            ),
+            timeout=remaining,
+        )
+        processed_tasks += 1
+        failed_tasks += int(not result.get("ok"))
+
+    return {"messages": history_count, "tasks": processed_tasks, "failed_tasks": failed_tasks}
+
+
+async def run_once_bounded(**kwargs) -> dict[str, int]:
+    timeout = max(0.1, float(kwargs["max_runtime_seconds"]))
+    return await asyncio.wait_for(run_once(**kwargs), timeout=timeout)
+
+
 async def run_agent(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="TDS P2 Autonomous Telegram Agent")
     parser.add_argument("--dry-run", action="store_true", help="Never submit answers or tap discovery buttons")
     parser.add_argument("--test-agent-only", action="store_true", help="Permit only ungraded /test_agent integration challenges")
+    parser.add_argument("--once", action="store_true", help="Poll recent Telegram history and exit after bounded processing")
+    parser.add_argument(
+        "--once-timeout-seconds",
+        type=int,
+        default=int(os.environ.get("TDS_ONCE_MAX_RUNTIME_SECONDS", "480")),
+        help="Maximum runtime for --once (default: 480 seconds)",
+    )
     controls = parser.add_mutually_exclusive_group()
     controls.add_argument("--status", action="store_true", help="Show local persistent agent status")
     controls.add_argument("--pause", action="store_true", help="Persistently pause task processing")
     controls.add_argument("--resume", action="store_true", help="Clear the persistent pause")
     args = parser.parse_args(argv)
+    if args.once_timeout_seconds < 30 or args.once_timeout_seconds > 3600:
+        parser.error("--once-timeout-seconds must be between 30 and 3600")
 
     load_secrets()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -198,6 +359,9 @@ async def run_agent(argv: list[str] | None = None) -> int:
         return 0
     store.migrate_non_question_pending()
     store.recover_interrupted()
+    recovered = store.recover_orphaned_questions()
+    if recovered:
+        logger.info("Recovered %s unanswered question(s) interrupted before task enqueue.", len(recovered))
 
     try:
         api_id = int(os.environ.get("TELEGRAM_API_ID") or os.environ.get("TG_API_ID") or "0")
@@ -214,10 +378,11 @@ async def run_agent(argv: list[str] | None = None) -> int:
         lock.release()
         print("BLOCKER: TELEGRAM_API_ID is missing or zero", file=sys.stderr)
         return 3
-    session_path = ROOT / "secrets" / "telegram.session"
-    client = TelegramClient(str(session_path), api_id, api_hash)
+    client, has_string_session = create_telegram_client(api_id, api_hash)
     try:
-        await client.start()
+        noninteractive = has_string_session or os.environ.get("TDS_NONINTERACTIVE", "0") == "1"
+        await start_telegram_client(client, noninteractive=noninteractive)
+        await verify_telegram_owner(client, owner_id)
         bot_resolved = await resolve_telegram_entity(client, "@tdsiitmbot")
         if getattr(bot_resolved.entity, "id", None) != bot_id:
             raise RuntimeError("Configured TDS_BOT_ID does not match @tdsiitmbot")
@@ -226,8 +391,12 @@ async def run_agent(argv: list[str] | None = None) -> int:
         if configured_logs_id and not is_placeholder_chat_id(configured_logs_id):
             logs_resolved = await resolve_telegram_entity(client, configured_logs_id)
     except Exception as exc:
-        await client.disconnect()
-        lock.release()
+        try:
+            await disconnect_bounded(client)
+        except Exception as disconnect_exc:
+            print(f"BLOCKER: Telegram disconnect failed: {type(disconnect_exc).__name__}", file=sys.stderr)
+        finally:
+            lock.release()
         print(f"BLOCKER: Telegram peer configuration could not be resolved: {exc}", file=sys.stderr)
         return 3
 
@@ -265,6 +434,8 @@ async def run_agent(argv: list[str] | None = None) -> int:
 
     @client.on(events.NewMessage)
     async def ingress(event):
+        if args.once:
+            return
         if getattr(event, "outgoing", False):
             if logs_group_id and event.chat_id == logs_group_id:
                 text = event.raw_text or ""
@@ -327,7 +498,7 @@ async def run_agent(argv: list[str] | None = None) -> int:
             await asyncio.sleep(interval)
 
     async def task_loop() -> None:
-        solver = Solver(workspace=WORKSPACE_DIR)
+        solver = Solver(workspace=WORKSPACE_DIR, store=store)
         while True:
             task = store.claim_next_task()
             if task:
@@ -364,6 +535,34 @@ async def run_agent(argv: list[str] | None = None) -> int:
             + ("DRY-RUN" if gateway.dry_run else "LIVE")
             + " mode. All outbound bot submissions remain fail-closed where state is protected."
         )
+        if args.once:
+            try:
+                summary = await run_once_bounded(
+                    client=client,
+                    chats=[
+                        (bot_chat_id, bot_resolved.input_peer, False),
+                        (p2_chat_id, p2_resolved.input_peer, True),
+                    ],
+                    bot_id=bot_id,
+                    store=store,
+                    gateway=gateway,
+                    orchestrator=orchestrator,
+                    solver=Solver(workspace=WORKSPACE_DIR, store=store),
+                    max_runtime_seconds=args.once_timeout_seconds,
+                    poll_seconds=float(os.environ.get("TDS_ONCE_POLL_SECONDS", "15")),
+                    test_agent_only=bool(args.test_agent_only),
+                    owner_chat=(logs_chat_id, logs_resolved.input_peer) if logs_resolved else None,
+                    owner_id=owner_id,
+                    owner_runner=owner,
+                )
+                await gateway.send_log(
+                    f"One-shot run completed: {summary['messages']} new Telegram messages processed; "
+                    f"{summary['tasks']} tasks handled; {summary['failed_tasks']} task failures."
+                )
+                return 5 if summary["failed_tasks"] else 0
+            except Exception as exc:
+                logger.error("One-shot execution failed: %s", type(exc).__name__)
+                return 4
         await gateway.send_discovery_command(bot_chat_id)
         if gateway.dry_run:
             await gateway.send_discovery_command(p2_chat_id, task_group=True)
@@ -377,13 +576,24 @@ async def run_agent(argv: list[str] | None = None) -> int:
             client.disconnected,
             stop_event.wait(),
         )
+        tasks.extend(coalesce_tasks.values())
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_value_exceptions=True)
-        await client.disconnect()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=10,
+            )
+        except asyncio.TimeoutError:
+            logger.error("Background worker shutdown exceeded its ten-second deadline")
         return 0
     finally:
-        lock.release()
+        try:
+            await disconnect_bounded(client)
+        except Exception as exc:
+            logger.error("Telegram disconnect did not complete: %s", type(exc).__name__)
+        finally:
+            lock.release()
 
 
 if __name__ == "__main__":

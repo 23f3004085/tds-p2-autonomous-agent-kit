@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -61,7 +62,11 @@ class TelegramGateway:
             text = "[decision log suppressed: secret-shaped content]"
         if scan_text_for_violations(text):
             text = "[decision log suppressed: PII or sensitive path]"
-        self.logger.info("%s", text)
+        decision = re.match(r"^\[([A-Z_]+ -> [A-Z_]+)\]", text)
+        if decision:
+            self.logger.info("Private decision logged: %s", decision.group(1))
+        else:
+            self.logger.info("Private agent event logged.")
         if not self.policy.logs_group_id or is_placeholder_chat_id(self.policy.logs_group_id):
             return None
         self.policy.validate_log_destination(self.policy.logs_group_id)

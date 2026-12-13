@@ -42,6 +42,11 @@ class GPTProvider:
             proc.kill()
             await proc.wait()
             raise GPTProviderError("GPT provider deadline exceeded")
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise
         if proc.returncode != 0:
             raise GPTProviderError("Codex container failed: " + err.decode("utf-8", "replace")[:500])
         text = out.decode("utf-8", "replace").strip()

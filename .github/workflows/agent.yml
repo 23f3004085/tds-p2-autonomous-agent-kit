@@ -2,7 +2,7 @@ name: TDS Project 2 agent
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"  
   workflow_dispatch:
 
 permissions:
@@ -67,12 +67,12 @@ jobs:
             python state_persistence.py decrypt \
               .state-download/lifecycle-state.enc data/tasks.db
           else
-            prior_runs="$(
-              gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/agent.yml/runs?branch=${GITHUB_REF_NAME}&status=completed&per_page=1" \
+            successful_runs="$(
+              gh api "/repos/${GITHUB_REPOSITORY}/actions/workflows/agent.yml/runs?branch=${GITHUB_REF_NAME}&status=success&per_page=1" \
                 --jq '.total_count'
             )"
-            if [[ "$prior_runs" != "0" ]]; then
-              echo "::error::No unexpired lifecycle artifact was found; refusing to initialize empty state after a prior run."
+            if [[ "$successful_runs" != "0" ]]; then
+              echo "::error::No unexpired lifecycle artifact was found after a successful run; refusing to initialize empty state."
               exit 1
             fi
             echo "No previous state artifact; initializing a new lifecycle database."

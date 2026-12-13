@@ -524,6 +524,10 @@ def authorise_action(
         return ActionDecision.UPDATE_STATE_NO_REPLY, "I received an error notice from the bot. I will not reply or retry automatically."
     if cat == MessageCategory.QUESTION_CONTINUATION:
         return ActionDecision.APPEND_CONTINUATION, f"I received a continuation for {label} and attached it to internal state without replying."
+    if cat == MessageCategory.QUESTION_UPDATE:
+        if q and str(q.get("status") or "").upper() in {"DISCOVERED", "OPENING"} and not q.get("manual_protected"):
+            return ActionDecision.SOLVE_AND_SUBMIT, f"I opened the previously discovered unanswered question ({label}) and queued it for solving."
+        return ActionDecision.NO_REPLY, f"I received an update for {label}, but it is not an explicitly eligible unopened question; no task was created."
     if cat == MessageCategory.QUESTION_LIST:
         return ActionDecision.DISCOVER_OPEN, "I parsed the /games list. Protected items are preserved; only unattempted open questions are eligible for inspection."
     if cat == MessageCategory.ANSWER_REJECTED:

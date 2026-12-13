@@ -68,6 +68,12 @@ class LifecycleStore:
                     answer TEXT,
                     verified INTEGER DEFAULT 0,
                     error TEXT,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    retry_after TEXT,
+                    provider TEXT,
+                    model TEXT,
+                    verification_evidence TEXT,
+                    confidence REAL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(chat_id, message_id)
@@ -155,10 +161,33 @@ class LifecycleStore:
                     FOREIGN KEY(task_id) REFERENCES tasks(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS discovery_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    command TEXT NOT NULL,
+                    message_id INTEGER,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
                 CREATE INDEX IF NOT EXISTS idx_questions_status ON questions(status);
                 """
             )
+            self._ensure_column(conn, "tasks", "retry_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "tasks", "retry_after", "TEXT")
+            self._ensure_column(conn, "tasks", "provider", "TEXT")
+            self._ensure_column(conn, "tasks", "model", "TEXT")
+            self._ensure_column(conn, "tasks", "verification_evidence", "TEXT")
+            self._ensure_column(conn, "tasks", "confidence", "REAL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_retry ON tasks(status, retry_after)")
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+        columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def get_message_decision(self, chat_id: int, message_id: int) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
@@ -231,6 +260,7 @@ class LifecycleStore:
         answer: Optional[str] = None,
         recorded_answer: Optional[str] = None,
         manual_protected: bool = False,
+        submission_prefix: Optional[str] = None,
     ) -> str:
         ts = _utc_now()
         with self.connect() as conn:
@@ -241,12 +271,12 @@ class LifecycleStore:
                     """
                     INSERT INTO questions (
                         question_key, chat_id, canonical_title, slug, source_msg_id,
-                        reply_target_msg_id, question_text, status, answer, recorded_answer,
+                        reply_target_msg_id, submission_prefix, question_text, status, answer, recorded_answer,
                         manual_protected, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (question_key, chat_id, canonical_title, slug, source_msg_id, source_msg_id, question_text, status, answer, recorded_answer, int(manual_protected), ts, ts),
+                    (question_key, chat_id, canonical_title, slug, source_msg_id, source_msg_id, submission_prefix, question_text, status, answer, recorded_answer, int(manual_protected), ts, ts),
                 )
                 return status
 
@@ -271,6 +301,8 @@ class LifecycleStore:
                 SET canonical_title = COALESCE(?, canonical_title),
                     slug = COALESCE(?, slug),
                     source_msg_id = COALESCE(?, source_msg_id),
+                    reply_target_msg_id = COALESCE(?, reply_target_msg_id),
+                    submission_prefix = COALESCE(?, submission_prefix),
                     question_text = COALESCE(?, question_text),
                     status = ?,
                     answer = COALESCE(?, answer),
@@ -279,7 +311,7 @@ class LifecycleStore:
                     updated_at = ?
                 WHERE question_key = ?
                 """,
-                (canonical_title, slug, source_msg_id, question_text, new_status, answer, new_rec, int(new_manual), ts, question_key),
+                (canonical_title, slug, source_msg_id, source_msg_id, submission_prefix, question_text, new_status, answer, new_rec, int(new_manual), ts, question_key),
             )
             return new_status
 
@@ -358,8 +390,23 @@ class LifecycleStore:
             elif category == "ANSWER_REJECTED":
                 if q["status"] == "ACCEPTED" or q["manual_protected"]:
                     return q
-                can_retry = bool(retry_allowed) and int(q["attempt_count"]) < 3
-                conn.execute("UPDATE questions SET status = ?, feedback = ?, retry_allowed = ?, updated_at = ? WHERE question_key = ?", ("RETRY_PENDING" if can_retry else "REJECTED", raw_text[:300], int(can_retry), ts, q["question_key"]))
+                attempts = int(q["attempt_count"]) + 1
+                can_retry = bool(retry_allowed) and attempts < 3
+                conn.execute(
+                    """
+                    UPDATE questions
+                    SET status = ?, feedback = ?, retry_allowed = ?, attempt_count = ?, updated_at = ?
+                    WHERE question_key = ?
+                    """,
+                    (
+                        "RETRY_PENDING" if can_retry else "REJECTED",
+                        raw_text[:300],
+                        int(can_retry),
+                        attempts,
+                        ts,
+                        q["question_key"],
+                    ),
+                )
             updated = conn.execute("SELECT * FROM questions WHERE question_key = ?", (q["question_key"],)).fetchone()
             return dict(updated) if updated else None
 
@@ -399,10 +446,22 @@ class LifecycleStore:
         ts = _utc_now()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM tasks WHERE status = 'pending' ORDER BY id ASC LIMIT 1").fetchone()
+            row = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status = 'pending' AND (retry_after IS NULL OR retry_after <= ?)
+                ORDER BY id ASC LIMIT 1
+                """,
+                (ts,),
+            ).fetchone()
             if row is None:
                 return None
-            conn.execute("UPDATE tasks SET status = 'processing', updated_at = ? WHERE id = ?", (ts, row["id"]))
+            changed = conn.execute(
+                "UPDATE tasks SET status = 'processing', retry_after = NULL, updated_at = ? WHERE id = ? AND status = 'pending'",
+                (ts, row["id"]),
+            ).rowcount
+            if changed != 1:
+                return None
             out = dict(row)
             out["status"] = "processing"
             return out
@@ -425,3 +484,143 @@ class LifecycleStore:
             t_cnt = conn.execute("UPDATE tasks SET status = 'pending', updated_at = ? WHERE status = 'processing'", (ts,)).rowcount
             q_cnt = conn.execute("UPDATE questions SET status = 'UNANSWERED', updated_at = ? WHERE status = 'PROCESSING' AND manual_protected = 0", (ts,)).rowcount
             return t_cnt, q_cnt
+
+    def list_questions(self) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM questions").fetchall()
+            return {row["question_key"]: dict(row) for row in rows}
+
+    def update_task_status(self, task_id: int, status: str, *, answer: Optional[str] = None, error: Optional[str] = None, verified: bool = False) -> None:
+        ts = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, answer = COALESCE(?, answer), error = COALESCE(?, error),
+                    verified = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, answer, error, int(verified), ts, task_id),
+            )
+
+    def save_task_solution(
+        self,
+        task_id: int,
+        *,
+        answer: str,
+        provider: str,
+        model: str,
+        verification_evidence: str,
+        confidence: float,
+        verified: bool,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed = conn.execute(
+                """
+                UPDATE tasks
+                SET answer = ?, provider = ?, model = ?, verification_evidence = ?,
+                    confidence = ?, verified = ?, status = ?, updated_at = ?
+                WHERE id = ? AND status = 'processing'
+                """,
+                (
+                    answer,
+                    provider,
+                    model,
+                    verification_evidence[:4000],
+                    confidence,
+                    int(verified),
+                    "verified" if verified else "verification_failed",
+                    _utc_now(),
+                    task_id,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError(f"Task {task_id} was not in processing state while saving solution")
+
+    def record_attempt(
+        self,
+        task_id: int,
+        *,
+        provider: str,
+        model: str,
+        attempt: int,
+        effort: str,
+        duration: float,
+        accepted: bool,
+        reason: Optional[str] = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO attempts (task_id, provider, model, attempt, effort, duration, accepted, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, provider, model, attempt, effort, max(0.0, duration), int(accepted), (reason or "")[:500] or None, _utc_now()),
+            )
+
+    def defer_task(self, task_id: int, error: str, *, delay_seconds: int, max_retries: int = 3) -> bool:
+        from datetime import timedelta
+
+        ts = datetime.now(timezone.utc)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT retry_count FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return False
+            retries = int(row["retry_count"]) + 1
+            status = "pending" if retries <= max_retries else "failed"
+            retry_at = (ts + timedelta(seconds=max(1, delay_seconds))).isoformat() if status == "pending" else None
+            conn.execute(
+                """
+                UPDATE tasks
+                SET retry_count = ?, status = ?, retry_after = ?, error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (retries, status, retry_at, error[:1000], ts.isoformat(), task_id),
+            )
+            return status == "pending"
+
+    def list_tasks(self, *, limit: int = 20, status: Optional[str] = None) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM tasks WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, max(1, min(limit, 200))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM tasks ORDER BY id DESC LIMIT ?",
+                    (max(1, min(limit, 200)),),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def record_discovery_run(
+        self,
+        chat_id: int,
+        command: str,
+        *,
+        message_id: Optional[int] = None,
+        status: str = "sent",
+        error: Optional[str] = None,
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO discovery_runs (chat_id, command, message_id, status, error, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (chat_id, command, message_id, status, (error or "")[:500] or None, _utc_now()),
+            )
+
+    def update_question_status(self, question_key: str, status: str, *, answer: Optional[str] = None, feedback: Optional[str] = None) -> None:
+        ts = _utc_now()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE questions
+                SET status = ?, answer = COALESCE(?, answer), feedback = COALESCE(?, feedback), updated_at = ?
+                WHERE question_key = ?
+                """,
+                (status, answer, feedback, ts, question_key),
+            )

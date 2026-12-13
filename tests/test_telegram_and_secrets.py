@@ -158,7 +158,10 @@ class TestTelegramAndSecretSecurity(unittest.TestCase):
             secret = root / "dummy_secret.txt"
             secret.write_text("DUMMY_VALUE", encoding="utf-8")
             link = safe_dir / "leak.txt"
-            os.symlink(secret, link)
+            try:
+                os.symlink(secret, link)
+            except OSError as exc:
+                self.skipTest(f"Symlink creation unavailable on this platform: {exc}")
             with self.assertRaises(PermissionError):
                 check_path_safety(link, [safe_dir])
             with self.assertRaises(PermissionError):

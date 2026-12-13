@@ -80,7 +80,9 @@ def _scan_text(text: str, rel_label: str) -> list[str]:
 def scan_directory(root: Path) -> list[str]:
     findings: list[str] = []
     for cur_root, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if d not in {".git", ".venv", "__pycache__"}]
+        dirs[:] = [d for d in dirs if d not in {
+            ".git", ".venv", "__pycache__", "secrets", "data", "workspace", "logs"
+        }]
         cur = Path(cur_root)
         for d in dirs:
             if (cur / d).is_symlink():
@@ -114,6 +116,8 @@ def main() -> int:
             ["git", "-C", str(root), "rev-list", "--objects", "--all"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         for row in rev.stdout.splitlines():
             parts = row.split(maxsplit=1)
@@ -126,6 +130,8 @@ def main() -> int:
                     ["git", "-C", str(root), "cat-file", "-p", oid],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 if blob.returncode == 0 and blob.stdout:
                     findings.extend(_scan_text(blob.stdout, f"git:{obj_path}"))

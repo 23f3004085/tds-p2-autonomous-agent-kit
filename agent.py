@@ -204,6 +204,7 @@ async def run_once(
     owner_chat: tuple[int, object] | None = None,
     owner_id: int | None = None,
     owner_runner: OwnerCommandRunner | None = None,
+    process_tasks: bool = True,
 ) -> dict[str, int]:
     """Poll Telegram history, discover questions, and drain eligible work within a deadline."""
     started = time.monotonic()
@@ -284,7 +285,7 @@ async def run_once(
 
     processed_tasks = 0
     failed_tasks = 0
-    while not store.is_paused() and time.monotonic() < deadline:
+    while process_tasks and not store.is_paused() and time.monotonic() < deadline:
         task = store.claim_next_task()
         if not task:
             break
@@ -317,6 +318,7 @@ async def run_agent(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Never submit answers or tap discovery buttons")
     parser.add_argument("--test-agent-only", action="store_true", help="Permit only ungraded /test_agent integration challenges")
     parser.add_argument("--once", action="store_true", help="Poll recent Telegram history and exit after bounded processing")
+    parser.add_argument("--poll-only", action="store_true", help="Poll and discover questions without processing queued tasks")
     parser.add_argument(
         "--once-timeout-seconds",
         type=int,
@@ -330,6 +332,8 @@ async def run_agent(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.once_timeout_seconds < 30 or args.once_timeout_seconds > 3600:
         parser.error("--once-timeout-seconds must be between 30 and 3600")
+    if args.poll_only and not args.once:
+        parser.error("--poll-only requires --once")
 
     load_secrets()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -554,6 +558,7 @@ async def run_agent(argv: list[str] | None = None) -> int:
                     owner_chat=(logs_chat_id, logs_resolved.input_peer) if logs_resolved else None,
                     owner_id=owner_id,
                     owner_runner=owner,
+                    process_tasks=not args.poll_only,
                 )
                 await gateway.send_log(
                     f"One-shot run completed: {summary['messages']} new Telegram messages processed; "

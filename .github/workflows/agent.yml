@@ -136,7 +136,7 @@ jobs:
           TDS_ONCE_MAX_RUNTIME_SECONDS: "480"
           TDS_ONCE_POLL_SECONDS: "20"
           PYTHONUNBUFFERED: "1"
-        run: python agent.py --once
+        run: python agent.py --once --poll-only
 
       - name: Encrypt lifecycle state
         if: always() && steps.restore.outcome == 'success'

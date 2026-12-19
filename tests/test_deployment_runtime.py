@@ -274,6 +274,43 @@ class DeploymentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gateway.discovery, [(BOT_CHAT, False), (GROUP_CHAT, True)])
             self.assertEqual(client.sent, [])
 
+    async def test_poll_only_preserves_queued_tasks(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = new_store(td)
+            store.upsert_question(
+                "slug:queued-task",
+                BOT_CHAT,
+                source_msg_id=101,
+                question_text="A queued task with enough detail to process.",
+                status="UNANSWERED",
+            )
+            task_id = store.enqueue_task(
+                "slug:queued-task",
+                BOT_CHAT,
+                101,
+                "A queued task with enough detail to process.",
+            )
+            gateway = FakeGateway()
+
+            summary = await run_once(
+                client=FakeHistoryClient(),
+                chats=[(BOT_CHAT, object(), False)],
+                bot_id=BOT_ID,
+                store=store,
+                gateway=gateway,
+                orchestrator=ConversationOrchestrator(store, gateway),
+                solver=SimpleNamespace(),
+                max_runtime_seconds=30,
+                poll_seconds=0,
+                process_tasks=False,
+            )
+
+            self.assertEqual(summary, {"messages": 0, "tasks": 0, "failed_tasks": 0})
+            self.assertEqual(gateway.discovery, [(BOT_CHAT, False)])
+            with store.connect() as conn:
+                status = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
+            self.assertEqual(status, "pending")
+
     async def test_one_shot_timeout_cancels_stalled_network_work(self):
         class HangingGateway:
             async def send_discovery_command(self, *_args, **_kwargs):

@@ -332,6 +332,8 @@ async def run_agent(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.once_timeout_seconds < 30 or args.once_timeout_seconds > 3600:
         parser.error("--once-timeout-seconds must be between 30 and 3600")
+    if args.poll_only and not args.once:
+        parser.error("--poll-only requires --once")
 
     load_secrets()
     DATA_DIR.mkdir(parents=True, exist_ok=True)

@@ -12,6 +12,7 @@ from cryptography.fernet import Fernet
 from agent import (
     create_telegram_client,
     disconnect_bounded,
+    run_agent,
     run_once,
     run_once_bounded,
     start_telegram_client,
@@ -310,6 +311,11 @@ class DeploymentRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with store.connect() as conn:
                 status = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
             self.assertEqual(status, "pending")
+
+    async def test_poll_only_requires_one_shot_mode(self):
+        with self.assertRaises(SystemExit) as raised:
+            await run_agent(["--poll-only"])
+        self.assertEqual(raised.exception.code, 2)
 
     async def test_one_shot_timeout_cancels_stalled_network_work(self):
         class HangingGateway:
